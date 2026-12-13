@@ -36,7 +36,9 @@ const TROUBLESHOOTING = [
 const UNAVAILABLE = "Photo storage is temporarily unavailable. Please try again in a few minutes.";
 const httpStatus = (err) => err?.$metadata?.httpStatusCode;
 
-function operationalError(err, action, key) {
+// The AppError a failed S3 call is reported as (503 / 502), with a log line naming the missing permission or setting.
+// Exported for the photo library, whose S3 calls use a client of their own (library.storage.js).
+export function operationalError(err, action, key) {
   const resource = `arn:aws:s3:::${bucket()}${key ? `/${key}` : ""}`;
   if (err?.name === "CredentialsProviderError" || (!httpStatus(err) && /credential/i.test(err?.message ?? ""))) {
     logger.error({ errName: err?.name, action }, `S3: could not obtain credentials from the default provider chain: ${TROUBLESHOOTING}`);

@@ -93,7 +93,48 @@ const schema = z.object({
   AWS_REGION: z.string().trim().default("ap-south-1"),
   AWS_S3_BUCKET_NAME: z.string().trim().default(""),
   AWS_S3_PRESIGNED_URL_EXPIRY_SECONDS: z.coerce.number().int().min(60).max(3600).default(300),
+
+  // S3 photo library (Admin → S3 Photo Library, website /photos), read live from S3: nothing about the photos is kept
+  // in the database or on the server. Three folders of AWS_S3_BUCKET_NAME, each ending in "/", none inside another.
+  // Empty S3_LIBRARY_PREFIX = feature off.
+  // The photos (e.g. Combined_Photos/): admins browse them, show them on the website and move them to trash
+  S3_LIBRARY_PREFIX: z.string().trim().default(""),
+  // Where "Move to trash" puts a photo (restorable)
+  S3_LIBRARY_TRASH_PREFIX: z.string().trim().default("Combined_Photos_Trash/"),
+  // "Show on website" copies the photo here, under a name made of its size and a code (no participant name or mobile
+  // number), so S3 lists the website's photos smallest first and visitors never see the original file name
+  S3_LIBRARY_WEBSITE_PREFIX: z.string().trim().default("Website_Photos/"),
+  // Makes the website copies' codes (and encrypts the original file name kept with each copy). Set it once, at least
+  // 32 random characters, and never change it: with a new secret the admin page no longer recognises the copies made
+  // before. Required in production when S3_LIBRARY_PREFIX is set; elsewhere it falls back to one derived from JWT_SECRET.
+  S3_LIBRARY_SECRET: z.string().trim().default(""),
 }).superRefine((v, ctx) => {
+  if (v.S3_LIBRARY_PREFIX) {
+    const prefix = /^[^/].*\/$/;
+    const folders = [
+      ["S3_LIBRARY_PREFIX", "Combined_Photos/"],
+      ["S3_LIBRARY_TRASH_PREFIX", "Combined_Photos_Trash/"],
+      ["S3_LIBRARY_WEBSITE_PREFIX", "Website_Photos/"],
+    ];
+    const valid = folders.filter(([name, example]) => {
+      if (prefix.test(v[name])) return true;
+      ctx.addIssue({ code: "custom", path: [name], message: `A folder such as "${example}" (no leading "/", ending in "/")` });
+      return false;
+    });
+    for (const [a] of valid) {
+      for (const [b] of valid) {
+        if (a !== b && v[b].startsWith(v[a])) {
+          ctx.addIssue({ code: "custom", path: [b], message: `${b} must be outside ${a} (the library, trash and website folders are separate)` });
+        }
+      }
+    }
+    if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(v.AWS_S3_BUCKET_NAME)) {
+      ctx.addIssue({ code: "custom", path: ["AWS_S3_BUCKET_NAME"], message: "A valid bucket name is required when S3_LIBRARY_PREFIX is set" });
+    }
+    if (v.S3_LIBRARY_SECRET ? v.S3_LIBRARY_SECRET.length < 32 : v.NODE_ENV === "production") {
+      ctx.addIssue({ code: "custom", path: ["S3_LIBRARY_SECRET"], message: "At least 32 random characters, set once and never changed (required in production when S3_LIBRARY_PREFIX is set)" });
+    }
+  }
   if (v.SMS_DRIVER === "http" && !(/^https?:\/\//.test(v.SMS_HTTP_URL) && v.SMS_HTTP_URL.includes("{phone}") && v.SMS_HTTP_URL.includes("{message}"))) {
     ctx.addIssue({ code: "custom", path: ["SMS_HTTP_URL"], message: "An http(s) URL containing {phone} and {message} is required when SMS_DRIVER=http" });
   }

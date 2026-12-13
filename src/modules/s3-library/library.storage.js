@@ -1,0 +1,124 @@
+// S3 access for the photo library: listing the library, trash and website folders of AWS_S3_BUCKET_NAME, server-side
+// copies and deletes, and short-lived signed links the browsers load the images from (no image passes through the API).
+// Its own client and connection pool, apart from the one registration uploads use (services/s3.service.js).
+// Credentials come from the default provider chain (the EC2 instance role).
+import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { env } from "../../config/env.js";
+import { operationalError } from "../../services/s3.service.js";
+
+const client = new S3Client({
+  region: env.AWS_REGION || "ap-south-1",
+  maxAttempts: 3,
+  requestHandler: {
+    connectionTimeout: 5_000,
+    socketTimeout: 30_000,
+    requestTimeout: 60_000,
+    throwOnRequestTimeout: true,
+    httpsAgent: { keepAlive: true, maxSockets: 64 },
+  },
+});
+
+// Indirection so tests can stub the network calls
+export const libraryTransport = {
+  send: (command, options) => client.send(command, options),
+  presign: (command, options) => getSignedUrl(client, command, options),
+};
+
+// The shared S3 error mapping (services/s3.service.js) logs the cause and picks the status; its message for a failed
+// request speaks of saving a participant photo, so the library says what actually happened
+function failure(err, action, key) {
+  const mapped = operationalError(err, action, key);
+  if (mapped.code === "S3_UNAVAILABLE") mapped.message = "S3 did not respond. Please try again in a moment";
+  return mapped;
+}
+
+const bucket = () => env.AWS_S3_BUCKET_NAME;
+export const libraryPrefix = () => env.S3_LIBRARY_PREFIX;
+export const trashPrefix = () => env.S3_LIBRARY_TRASH_PREFIX;
+export const websitePrefix = () => env.S3_LIBRARY_WEBSITE_PREFIX;
+export const libraryEnabled = () => Boolean(env.S3_LIBRARY_PREFIX && env.AWS_S3_BUCKET_NAME);
+
+const status = (err) => err?.$metadata?.httpStatusCode;
+export const isNotFound = (err) => ["NoSuchKey", "NotFound"].includes(err?.name) || status(err) === 404;
+
+// Images a browser shows. Anything else in the folders (documents, HEIC, folder markers) is left out of the library.
+const TYPES = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp", gif: "image/gif", avif: "image/avif" };
+export const IMAGE_EXTENSIONS = Object.keys(TYPES);
+export const extensionOf = (key) => /\.([a-z0-9]+)$/i.exec(key)?.[1]?.toLowerCase() ?? "";
+
+// The Content-Type an image is served with: from its extension, never from the object's own metadata
+export const contentTypeOf = (key) => TYPES[extensionOf(key)] ?? "application/octet-stream";
+
+export const isImageKey = (key) => typeof key === "string" && !key.endsWith("/") && key.length <= 1024 && extensionOf(key) in TYPES;
+export const isLibraryImage = (object) => Boolean(object?.Key) && isImageKey(object.Key) && Number(object.Size) > 0;
+
+// Up to maxKeys keys under `prefix` after `startAfter` (exclusive), in the order S3 keeps them (UTF-8 byte order)
+export async function listKeys(prefix, { startAfter, maxKeys = 1000 } = {}) {
+  try {
+    const out = await libraryTransport.send(new ListObjectsV2Command({
+      Bucket: bucket(), Prefix: prefix, MaxKeys: maxKeys, ...(startAfter ? { StartAfter: startAfter } : {}),
+    }));
+    return { contents: out.Contents ?? [], truncated: Boolean(out.IsTruncated) };
+  } catch (err) {
+    throw failure(err, "s3:ListBucket", null);
+  }
+}
+
+// { size, etag, lastModified, metadata } or null when the object does not exist
+export async function headObject(key) {
+  try {
+    const out = await libraryTransport.send(new HeadObjectCommand({ Bucket: bucket(), Key: key }));
+    return { size: Number(out.ContentLength ?? 0), etag: out.ETag ?? null, lastModified: out.LastModified ?? null, metadata: out.Metadata ?? {} };
+  } catch (err) {
+    if (isNotFound(err)) return null;
+    throw failure(err, "s3:GetObject", key);
+  }
+}
+
+// Server-side copy (no bytes pass through the API). With `metadata`, the copy gets that metadata and the Content-Type
+// of its extension instead of the source's. Returns false when the source does not exist.
+export async function copyObject(fromKey, toKey, { metadata } = {}) {
+  try {
+    await libraryTransport.send(new CopyObjectCommand({
+      Bucket: bucket(),
+      Key: toKey,
+      CopySource: `${bucket()}/${fromKey.split("/").map(encodeURIComponent).join("/")}`,
+      ...(metadata
+        ? { MetadataDirective: "REPLACE", Metadata: metadata, ContentType: contentTypeOf(toKey), CacheControl: "public, max-age=86400" }
+        : { MetadataDirective: "COPY" }),
+    }));
+    return true;
+  } catch (err) {
+    if (isNotFound(err)) return false;
+    throw failure(err, "s3:PutObject", toKey);
+  }
+}
+
+// Idempotent: S3 answers success for a key that is already gone
+export async function deleteObject(key) {
+  try {
+    await libraryTransport.send(new DeleteObjectCommand({ Bucket: bucket(), Key: key }));
+  } catch (err) {
+    if (isNotFound(err)) return;
+    throw failure(err, "s3:DeleteObject", key);
+  }
+}
+
+// A browser's link to one image, straight from S3. Signed at the start of the current 10-minute window, so the same
+// image keeps the same URL for that long (the browser cache serves it again when the page is reopened); valid 50-60
+// minutes after it was issued.
+const WINDOW_MS = 10 * 60_000;
+export async function signedImageUrl(key, { visibility = "private" } = {}) {
+  const signingDate = new Date(Math.floor(Date.now() / WINDOW_MS) * WINDOW_MS);
+  try {
+    return await libraryTransport.presign(new GetObjectCommand({
+      Bucket: bucket(),
+      Key: key,
+      ResponseContentType: contentTypeOf(key),
+      ResponseCacheControl: `${visibility}, max-age=3000`,
+    }), { expiresIn: 3600, signingDate });
+  } catch (err) {
+    throw failure(err, "s3:GetObject", key);
+  }
+}

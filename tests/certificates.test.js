@@ -17,7 +17,7 @@ let queue;
 let certificates;
 let certificateToken;
 let registrations;
-let loadAsJpeg;
+let loadCertificatePhoto;
 let paths;
 const auth = () => ({ Authorization: `Bearer ${token}` });
 
@@ -31,7 +31,7 @@ before(async () => {
   certificates = await import("../src/modules/certificates/certificates.service.js");
   ({ certificateToken } = await import("../src/modules/certificates/certificate.links.js"));
   registrations = await import("../src/modules/registrations/registrations.service.js");
-  ({ loadAsJpeg } = await import("../src/services/image.service.js"));
+  ({ loadCertificatePhoto } = await import("../src/modules/certificates/certificate.renderer.js"));
   ({ paths } = await import("../src/config/paths.js"));
   token = (await request(app).post("/api/auth/login").send(ADMIN)).body.token;
 });
@@ -169,7 +169,7 @@ describe("certificate email queue", () => {
        FROM certificates c JOIN registrations r ON r.id = c.registration_id
        JOIN registration_photos p ON p.registration_id = r.id AND p.is_current AND p.position = 1`);
     const photos = new Map();
-    for (const c of rows) photos.set(c.registration_id, await loadAsJpeg(c.image_path, 483, 231, "attention"));
+    for (const c of rows) photos.set(c.registration_id, await loadCertificatePhoto(c.image_path));
 
     for (const c of rows) {
       const mails = box.sent.filter((m) => m.to === c.email);

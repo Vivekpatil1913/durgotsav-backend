@@ -21,6 +21,7 @@ import { rbacRouter } from "../modules/rbac/rbac.module.js";
 import { istDateTime } from "../modules/award/award.export.js";
 import { adminAwardRouter } from "../modules/award/award.routes.js";
 import { importRouter } from "../modules/imports/import.routes.js";
+import { adminLibraryRouter } from "../modules/s3-library/library.routes.js";
 import * as registrations from "../modules/registrations/registrations.service.js";
 import { wakeRejectionEmails } from "../modules/registrations/rejection-emails.js";
 import {
@@ -461,6 +462,9 @@ websiteGallery.post("/bulk",
   }));
 
 router.use("/website-gallery", websiteGallery);
+
+// ------------------------------------------------------------- S3 photo library (Combined_Photos)
+router.use("/s3-library", adminLibraryRouter);
 
 // ------------------------------------------------------------- शिवदुर्ग भूषण पुरस्कार
 router.use("/shivdurg-award", adminAwardRouter);

@@ -81,13 +81,20 @@ export class CertificateDataError extends Error {
   }
 }
 
+// The participant's photo exactly as it is embedded in the certificate (4× the photo area, whole photo, centred).
+// Exported so the tests check the very bytes a certificate carries.
+export function loadCertificatePhoto(photoPath) {
+  const t = TEMPLATE.photo;
+  return loadAsJpeg(photoPath, t.width * 4, t.height * 4, "centre", "contain");
+}
+
 async function prepare(cert, { requirePhoto }) {
   const { registration_id: id, durgveer_no: durgveerNo, photo_path: photoPath } = cert;
   if (!Number.isInteger(durgveerNo) || durgveerNo < 1) {
     throw new CertificateDataError("NO_DURGVEER_NO", `Certificate of registration ${id} has no दुर्गवीर number`);
   }
   const t = TEMPLATE.photo;
-  const photo = await loadAsJpeg(photoPath, t.width * 4, t.height * 4, "centre", "contain");
+  const photo = await loadCertificatePhoto(photoPath);
   if (!photo && requirePhoto) {
     throw new CertificateDataError("PHOTO_MISSING", `Photo of registration ${id} could not be read (${photoPath ?? "none on record"})`);
   }

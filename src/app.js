@@ -10,6 +10,7 @@ import { errorHandler, notFoundHandler } from "./middleware/error.js";
 import { apiLimiter, publicReadLimiter } from "./middleware/rateLimit.js";
 import { authRouter } from "./modules/auth/auth.module.js";
 import { publicAwardRouter } from "./modules/award/award.routes.js";
+import { publicPhotosRouter } from "./modules/s3-library/library.routes.js";
 import adminRoutes from "./routes/admin.routes.js";
 import legacyRoutes from "./routes/legacy.routes.js";
 import publicRoutes from "./routes/public.routes.js";
@@ -44,6 +45,8 @@ export function createApp() {
   // must not share the public per-address budget, so they are routed before it
   app.use("/api/auth", authRouter);
   app.use("/api/admin", adminRoutes);
+  // The website's photo page: its list has the general budget; its images load from S3, never through the API
+  app.use("/api/photos", publicPhotosRouter);
   app.use("/api", apiLimiter, publicReadLimiter);
   app.use("/api/shivdurg-award", publicAwardRouter);
   app.use("/api", publicRoutes);
