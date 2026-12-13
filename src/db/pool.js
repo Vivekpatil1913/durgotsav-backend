@@ -16,6 +16,7 @@ export function dbConfig(database = env.DB_NAME) {
     user: env.DB_USER,
     password: env.DB_PASSWORD,
     database,
+    ssl: env.DB_SSL ? { rejectUnauthorized: false } : undefined,
   };
 }
 

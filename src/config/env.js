@@ -19,6 +19,7 @@ const schema = z.object({
   DB_PASSWORD: z.string().default(""),
   DB_NAME: z.string().default("durgotsav_2026"),
   DB_POOL_MAX: z.coerce.number().default(10),
+  DB_SSL: bool,
   // Separate connections for admin analytics (dashboard and district/city statistics), so slow whole-table reports
   // never take the connections registrations and downloads need. Keep instances × (DB_POOL_MAX + this) under
   // PostgreSQL's max_connections.
