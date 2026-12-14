@@ -3,6 +3,10 @@
 //   npm run s3:check -- --write  -> also PUTs, GETs and DELETEs tiny objects under _healthcheck/ and thumbnail/_healthcheck/
 import { env } from "../src/config/env.js";
 import { checkS3Credentials, deleteObject, getObject, presignGetUrl, putObject, putObjectIfAbsent } from "../src/services/s3.service.js";
+import {
+  copyObject, deleteObject as deleteLibraryObject, getSmallObjectText, isLibraryImage, libraryEnabled, libraryPrefix, listKeys,
+  putSmallObject, signedImageUrl, trashPrefix, websitePrefix,
+} from "../src/modules/s3-library/library.storage.js";
 
 console.log(`Bucket: ${env.AWS_S3_BUCKET_NAME || "(not set)"} · Region: ${env.AWS_REGION} · Storage mode: ${env.PARTICIPANT_IMAGE_STORAGE}`);
 if (!env.AWS_S3_BUCKET_NAME) {
@@ -50,11 +54,19 @@ if (libraryEnabled()) {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   // Not image names, so neither the admin page nor the website ever lists the test copies
   const folders = [libraryPrefix(), trashPrefix(), websitePrefix()];
-  const copies = folders.map((folder) => `${folder}_healthcheck-${stamp}.txt`);
+  const copies = [libraryPrefix(), trashPrefix()].map((folder) => `${folder}_healthcheck-${stamp}.txt`);
+  const note = `${websitePrefix()}_healthcheck-${stamp}.txt`;
   try {
     for (const folder of folders) {
       const { contents, truncated } = await listKeys(folder, { maxKeys: 100 });
       console.log(`✔ s3:ListBucket ${folder} — ${contents.filter(isLibraryImage).length} photo(s) in the first ${contents.length} key(s)${truncated ? ", more follow" : ""}`);
+    }
+    const saved = await getSmallObjectText(`${websitePrefix()}photo-count.json`);
+    if (saved) {
+      const count = JSON.parse(saved);
+      console.log(`✔ s3:GetObject ${websitePrefix()}photo-count.json — ${count.total} photo(s), counted ${count.built_at}`);
+    } else {
+      console.log(`  No saved photo count yet (${websitePrefix()}photo-count.json): the API writes it after its first count`);
     }
     const photo = (await listKeys(libraryPrefix(), { maxKeys: 100 })).contents.find(isLibraryImage);
     if (!photo) {
@@ -64,19 +76,24 @@ if (libraryEnabled()) {
       const bytes = (await res.arrayBuffer()).byteLength;
       if (!res.ok) throw new Error(`the signed photo link returned HTTP ${res.status}`);
       console.log(`✔ s3:GetObject through a signed link: ${photo.Key} (${bytes} bytes read, nothing saved)`);
-      if (write) {
-        for (const key of copies) {
-          if (!(await copyObject(photo.Key, key))) throw new Error("the photo disappeared during the check");
-          await deleteLibraryObject(key);
-          console.log(`✔ s3:PutObject + s3:DeleteObject under ${key.slice(0, key.lastIndexOf("/") + 1)} (test copy removed)`);
-        }
-      } else {
-        console.log("Run with -- --write to also test copying photos to the trash and website folders and removing them.");
+    }
+    if (write) {
+      for (const key of photo ? copies : []) {
+        if (!(await copyObject(photo.Key, key))) throw new Error("the photo disappeared during the check");
+        await deleteLibraryObject(key);
+        console.log(`✔ s3:PutObject + s3:DeleteObject under ${key.slice(0, key.lastIndexOf("/") + 1)} (test copy removed)`);
       }
+      // The website folder holds only small objects: removed-photo markers and the photo count
+      await putSmallObject(note, "durgotsav s3 check");
+      if ((await getSmallObjectText(note)) !== "durgotsav s3 check") throw new Error(`${note} could not be read back`);
+      await deleteLibraryObject(note);
+      console.log(`✔ s3:PutObject + s3:GetObject + s3:DeleteObject under ${websitePrefix()} (test object removed)`);
+    } else {
+      console.log("Run with -- --write to also test writing to the trash and website folders and removing the test objects.");
     }
   } catch (err) {
-    // Removes the test copies made before the failure (never the photo itself)
-    await Promise.allSettled(copies.map((key) => deleteLibraryObject(key)));
+    // Removes the test objects made before the failure (never the photo itself)
+    await Promise.allSettled([...copies, note].map((key) => deleteLibraryObject(key)));
     console.error(`✘ Photo library: ${err.code ?? ""} ${err.message} — see the server log lines above for the missing permission`);
     process.exit(1);
   }

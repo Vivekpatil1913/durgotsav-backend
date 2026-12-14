@@ -99,17 +99,17 @@ const schema = z.object({
   // S3 photo library (Admin → S3 Photo Library, website /photos), read live from S3: nothing about the photos is kept
   // in the database or on the server. Three folders of AWS_S3_BUCKET_NAME, each ending in "/", none inside another.
   // Empty S3_LIBRARY_PREFIX = feature off.
-  // The photos (e.g. Combined_Photos/): admins browse them, show them on the website and move them to trash
+  // The photos (e.g. Combined_Photos/): all of them are on the website's /photos page unless an admin removes one;
+  // admins browse them and move them to trash
   S3_LIBRARY_PREFIX: z.string().trim().default(""),
   // Where "Move to trash" puts a photo (restorable)
   S3_LIBRARY_TRASH_PREFIX: z.string().trim().default("Combined_Photos_Trash/"),
-  // "Show on website" copies the photo here, under a name made of its size and a code (no participant name or mobile
-  // number), so S3 lists the website's photos smallest first and visitors never see the original file name
+  // The website's folder: an empty marker removed/<file name> for each photo removed from the website, and the saved
+  // photo count (photo-count.json). Never photos.
   S3_LIBRARY_WEBSITE_PREFIX: z.string().trim().default("Website_Photos/"),
-  // Makes the website copies' codes (and encrypts the original file name kept with each copy). Set it once, at least
-  // 32 random characters, and never change it: with a new secret the admin page no longer recognises the copies made
-  // before. Required in production when S3_LIBRARY_PREFIX is set; elsewhere it falls back to one derived from JWT_SECRET.
-  S3_LIBRARY_SECRET: z.string().trim().default(""),
+  // How often the photos are counted again, in minutes (one listing per 1,000 photos). 0 = only at start-up and when an
+  // admin clicks "Count again". Removals, trash and restore made in the admin page update the count at once anyway.
+  S3_LIBRARY_RECOUNT_MINUTES: z.coerce.number().int().min(0).max(10_080).default(60),
 }).superRefine((v, ctx) => {
   if (v.S3_LIBRARY_PREFIX) {
     const prefix = /^[^/].*\/$/;
@@ -132,9 +132,6 @@ const schema = z.object({
     }
     if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(v.AWS_S3_BUCKET_NAME)) {
       ctx.addIssue({ code: "custom", path: ["AWS_S3_BUCKET_NAME"], message: "A valid bucket name is required when S3_LIBRARY_PREFIX is set" });
-    }
-    if (v.S3_LIBRARY_SECRET ? v.S3_LIBRARY_SECRET.length < 32 : v.NODE_ENV === "production") {
-      ctx.addIssue({ code: "custom", path: ["S3_LIBRARY_SECRET"], message: "At least 32 random characters, set once and never changed (required in production when S3_LIBRARY_PREFIX is set)" });
     }
   }
   if (v.SMS_DRIVER === "http" && !(/^https?:\/\//.test(v.SMS_HTTP_URL) && v.SMS_HTTP_URL.includes("{phone}") && v.SMS_HTTP_URL.includes("{message}"))) {

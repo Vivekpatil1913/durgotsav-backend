@@ -1,8 +1,11 @@
 // S3 access for the photo library: listing the library, trash and website folders of AWS_S3_BUCKET_NAME, server-side
-// copies and deletes, and short-lived signed links the browsers load the images from (no image passes through the API).
+// copies and deletes, the small objects of the website folder (removed-photo markers, the photo count), and
+// short-lived signed links the browsers load the images from (no image passes through the API).
 // Its own client and connection pool, apart from the one registration uploads use (services/s3.service.js).
 // Credentials come from the default provider chain (the EC2 instance role).
-import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3";
+import {
+  CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client,
+} from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { env } from "../../config/env.js";
 import { operationalError } from "../../services/s3.service.js";
@@ -92,6 +95,26 @@ export async function copyObject(fromKey, toKey, { metadata } = {}) {
   } catch (err) {
     if (isNotFound(err)) return false;
     throw failure(err, "s3:PutObject", toKey);
+  }
+}
+
+// A small object of the website folder (a removed-photo marker, the photo count): never a photo
+export async function putSmallObject(key, body, contentType = "text/plain") {
+  try {
+    await libraryTransport.send(new PutObjectCommand({ Bucket: bucket(), Key: key, Body: body, ContentType: contentType }));
+  } catch (err) {
+    throw failure(err, "s3:PutObject", key);
+  }
+}
+
+// Its text, or null when the object does not exist
+export async function getSmallObjectText(key) {
+  try {
+    const out = await libraryTransport.send(new GetObjectCommand({ Bucket: bucket(), Key: key }));
+    return await out.Body.transformToString();
+  } catch (err) {
+    if (isNotFound(err)) return null;
+    throw failure(err, "s3:GetObject", key);
   }
 }
 

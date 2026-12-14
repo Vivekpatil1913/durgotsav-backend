@@ -24,7 +24,7 @@ export const MODULES = [
   // ---- Content ----
   { key: "website_gallery",     label: "Website Gallery (View & Manage Display)", group: "Content",       supportsWrite: true,  supportsDelete: false },
   { key: "website_gallery_bulk",label: "Website Gallery Selection (Select & Bulk Add/Remove)", group: "Content", supportsWrite: false, supportsDelete: false, alwaysEditable: true },
-  { key: "s3_library",          label: "S3 Photo Library (view · show on / remove from website · trash, restore, delete forever)", group: "Content", supportsWrite: true, supportsDelete: true },
+  { key: "s3_library",          label: "S3 Photo Library (view · remove from / restore to website · trash, restore, delete forever)", group: "Content", supportsWrite: true, supportsDelete: true },
   { key: "forts",               label: "Forts",                               group: "Content",       supportsWrite: true,  supportsDelete: true  },
   { key: "content",             label: "Content (Events / Videos / Announcements / etc.)", group: "Content", supportsWrite: true, supportsDelete: true },
   // ---- System ----

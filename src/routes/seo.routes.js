@@ -15,6 +15,7 @@ const STATIC_ROUTES = [
   ["/certificate", "monthly", "0.7"],
   ["/gallery", "daily", "0.8"],
   ["/album", "daily", "0.7"],
+  ["/gwr-attempt-album", "daily", "0.8"],
   ["/photos", "daily", "0.7"],
   ["/videos", "weekly", "0.5"],
   ["/updates", "weekly", "0.6"],

@@ -6,6 +6,7 @@ import { startCertificateWorker, stopCertificateWorker } from "./modules/certifi
 import { startRejectionEmailWorker, stopRejectionEmailWorker } from "./modules/registrations/rejection-emails.js";
 import { startSmsWorker, stopSmsWorker } from "./modules/sms/sms.worker.js";
 import * as galleryService from "./modules/gallery/gallery.service.js";
+import { startLibraryIndex } from "./modules/s3-library/library.index.js";
 import * as stats from "./modules/stats/stats.service.js";
 import { checkS3Credentials } from "./services/s3.service.js";
 import { logger } from "./utils/logger.js";
@@ -18,6 +19,8 @@ const server = app.listen(env.PORT, () => {
   Promise.allSettled([stats.publicStats(), galleryService.gallery({ page: 1, limit: 10 }), galleryService.latest(12)])
     .then((results) => results.filter((r) => r.status === "rejected")
       .forEach((r) => logger.warn({ err: r.reason }, "Cache warm-up failed")));
+  // S3 photo library: the saved photo count and the removed-photo list, then a new count in the background when due
+  startLibraryIndex().catch((err) => logger.warn({ err }, "S3 photo library: start-up failed"));
   if (!env.mailEnabled) logger.warn("Email is OFF — set SMTP_PASSWORD (Gmail App Password) in .env to send certificates");
   if (env.CERTIFICATE_WORKER === "embedded") {
     startCertificateWorker();
