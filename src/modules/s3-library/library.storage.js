@@ -98,24 +98,50 @@ export async function copyObject(fromKey, toKey, { metadata } = {}) {
   }
 }
 
-// A small object of the website folder (a removed-photo marker, the photo count): never a photo
-export async function putSmallObject(key, body, contentType = "text/plain") {
+// Another write changed the object first (a conditional write was refused): read it again and retry
+export class WriteConflictError extends Error {
+  constructor(key) {
+    super(`The object ${key} was changed by another write`);
+    this.name = "WriteConflictError";
+  }
+}
+
+// A small object of the website folder (a removed-photo marker, the photo count, the website order): never a photo.
+// `ifMatch` (an ETag) writes only over that version; `ifNoneMatch: "*"` only when there is none yet (S3 conditional
+// writes). Returns the new ETag.
+export async function putSmallObject(key, body, contentType = "text/plain", { ifMatch, ifNoneMatch } = {}) {
   try {
-    await libraryTransport.send(new PutObjectCommand({ Bucket: bucket(), Key: key, Body: body, ContentType: contentType }));
+    const out = await libraryTransport.send(new PutObjectCommand({
+      Bucket: bucket(), Key: key, Body: body, ContentType: contentType,
+      ...(ifMatch ? { IfMatch: ifMatch } : {}),
+      ...(ifNoneMatch ? { IfNoneMatch: ifNoneMatch } : {}),
+    }));
+    return out?.ETag ?? null;
   } catch (err) {
+    // 412: the object is not the version expected; 409: another conditional write to it is in flight
+    if ((ifMatch || ifNoneMatch) && (err?.name === "PreconditionFailed" || [409, 412].includes(status(err)))) throw new WriteConflictError(key);
+    // If-Match on an object deleted meanwhile: also someone else's change
+    if (ifMatch && isNotFound(err)) throw new WriteConflictError(key);
+    // A store without conditional writes: written plainly (the server still makes one change at a time)
+    if ((ifMatch || ifNoneMatch) && (err?.name === "NotImplemented" || status(err) === 501)) return putSmallObject(key, body, contentType);
     throw failure(err, "s3:PutObject", key);
+  }
+}
+
+// Its text and ETag, or null when the object does not exist
+export async function getSmallObject(key) {
+  try {
+    const out = await libraryTransport.send(new GetObjectCommand({ Bucket: bucket(), Key: key }));
+    return { text: await out.Body.transformToString(), etag: out.ETag ?? null };
+  } catch (err) {
+    if (isNotFound(err)) return null;
+    throw failure(err, "s3:GetObject", key);
   }
 }
 
 // Its text, or null when the object does not exist
 export async function getSmallObjectText(key) {
-  try {
-    const out = await libraryTransport.send(new GetObjectCommand({ Bucket: bucket(), Key: key }));
-    return await out.Body.transformToString();
-  } catch (err) {
-    if (isNotFound(err)) return null;
-    throw failure(err, "s3:GetObject", key);
-  }
+  return (await getSmallObject(key))?.text ?? null;
 }
 
 // Idempotent: S3 answers success for a key that is already gone

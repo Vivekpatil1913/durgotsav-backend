@@ -1,8 +1,8 @@
 // S3 photo library (Combined_Photos), read live from S3: every photo is on the website unless an admin removes it (an
 // empty marker in the website folder; the photo itself is never touched), the count and page map (numbered pages of
 // any size, direct jumps, one or two listings a page), the public /photos pages (10 a page, with the total), trash /
-// restore / delete forever keeping the count right without a new count, failures, permissions, and nothing about the
-// photos in the database. The S3 transport is an in-memory fake that keeps keys in byte order and answers at most 7
+// restore / delete forever keeping the count right without a new count, the website order (photos shown first / last,
+// one small JSON file in the website folder), failures, permissions, and nothing about the photos in the database. The S3 transport is an in-memory fake that keeps keys in byte order and answers at most 7
 // keys a listing (so multi-request pages are exercised); live access is checked with `npm run s3:check -- --write`
 // on the server.
 import assert from "node:assert/strict";
@@ -23,6 +23,7 @@ const PREFIX = "Combined_Photos/";
 const TRASH = "Combined_Photos_Trash/";
 const WEB = "Website_Photos/";
 const MARKERS = `${WEB}removed/`;
+const ORDER_FILE = `${WEB}website-order.json`;
 const EVERY = 4; // the page map notes every 4th photo here (every 1,000th in production)
 
 let app;
@@ -33,14 +34,19 @@ const auth = (t = token) => ({ Authorization: `Bearer ${t}` });
 
 // ---- fake S3
 const objects = new Map();
-const faults = { list: 0, head: 0 };
+const faults = { list: 0, head: 0, orderGet: 0, orderPut: 0 };
+// beforeOrderPut: runs before each write of the website order while set (another server saving in between)
+const hooks = { beforeOrderPut: null };
+let etagSeq = 0;
+const newEtag = () => `"e${++etagSeq}"`;
 const calls = { list: 0, starts: [] };
 let gate = null; // { at: n, open: Promise } holds the n-th listing of a count until opened
 let countListings = 0;
 const awsError = (name, status) => Object.assign(new Error(name), { name, $metadata: { httpStatusCode: status } });
 const putFake = (key, size, extra = {}) => objects.set(key, {
-  size, etag: `"${Math.random().toString(16).slice(2, 14)}"`, modified: new Date(), metadata: {}, ...extra,
+  size, etag: newEtag(), modified: new Date(), metadata: {}, ...extra,
 });
+const putText = (key, body) => putFake(key, Buffer.byteLength(body), { body, contentType: "application/json" });
 const byteOrder = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
 const keysIn = (prefix) => [...objects.keys()].filter((k) => k.startsWith(prefix)).sort(byteOrder);
 
@@ -90,14 +96,31 @@ async function fakeSend(cmd) {
   }
   if (cmd instanceof PutObjectCommand) {
     assert.ok(input.Key.startsWith(WEB), "only the website folder is ever written to directly");
+    if (input.Key === ORDER_FILE) {
+      if (faults.orderPut > 0) {
+        faults.orderPut -= 1;
+        throw awsError("InternalError", 500);
+      }
+      hooks.beforeOrderPut?.();
+    }
+    // S3 conditional writes
+    const existing = objects.get(input.Key);
+    if (input.IfNoneMatch === "*" && existing) throw awsError("PreconditionFailed", 412);
+    if (input.IfMatch && !existing) throw awsError("NoSuchKey", 404);
+    if (input.IfMatch && existing.etag !== input.IfMatch) throw awsError("PreconditionFailed", 412);
     const body = String(input.Body ?? "");
-    objects.set(input.Key, { size: Buffer.byteLength(body), etag: `"${Date.now()}"`, modified: new Date(), metadata: {}, body, contentType: input.ContentType });
-    return {};
+    const etag = newEtag();
+    objects.set(input.Key, { size: Buffer.byteLength(body), etag, modified: new Date(), metadata: {}, body, contentType: input.ContentType });
+    return { ETag: etag };
   }
   if (cmd instanceof GetObjectCommand) {
+    if (input.Key === ORDER_FILE && faults.orderGet > 0) {
+      faults.orderGet -= 1;
+      throw awsError("InternalError", 500);
+    }
     const object = objects.get(input.Key);
     if (!object) throw awsError("NoSuchKey", 404);
-    return { Body: { transformToString: async () => object.body ?? "" } };
+    return { ETag: object.etag, Body: { transformToString: async () => object.body ?? "" } };
   }
   if (cmd instanceof DeleteObjectCommand) {
     objects.delete(input.Key);
@@ -484,5 +507,356 @@ describe("S3 photo library: search, odd files, failures, rules", () => {
     assert.equal(meta.library_total, NAMES.length);
     assert.deepEqual((await publicPages()).flat(), ORDER);
     assert.ok(objects.has(`${WEB}000000017000_0123456789abcdef0123.jpg`), "earlier website copies are left alone");
+  });
+});
+
+// ---------------------------------------------------------------- website order
+
+const orderAct = (path, body, t) => act(`order/${path}`, body, t);
+const savedNames = (l) => JSON.parse(objects.get(ORDER_FILE).body).lists[l].map(([name]) => name);
+const removedNow = () => new Set(keysIn(MARKERS).map((k) => k.slice(MARKERS.length)));
+
+// What the website must show: the "first" photos in their order, every other photo by file name, then the "last"
+// ones; photos removed from the website or no longer in the folder left out
+function expectedSite(first, last) {
+  const removed = removedNow();
+  const off = (n) => removed.has(n) || !objects.has(PREFIX + n);
+  const pinned = new Set([...first, ...last]);
+  return [...first.filter((n) => !off(n)), ...ORDER.filter((n) => !pinned.has(n) && !off(n)), ...last.filter((n) => !off(n))];
+}
+
+// Every page of the website: each photo once, 10 a page (the last page the rest), numbered 1…N, and the total
+async function assertSite(expected) {
+  const site = await publicPages();
+  assert.deepEqual(site.flat(), expected);
+  assert.equal(site.length, Math.max(1, Math.ceil(expected.length / 10)));
+  site.forEach((page, i) => assert.equal(page.length, Math.min(10, expected.length - i * 10), `page ${i + 1}`));
+  for (let p = 1; p <= site.length; p++) {
+    const res = await photos(p);
+    assert.deepEqual(res.body.data.map((x) => x.id), res.body.data.map((_, i) => (p - 1) * 10 + i + 1));
+  }
+  assert.equal((await request(app).get("/api/photos/count")).body.data.total, expected.length);
+}
+
+describe("S3 photo library: website order (photos shown first / shown last)", () => {
+  let order;
+  let library;
+  let tokens;
+  before(async () => {
+    order = await import("../src/modules/s3-library/library.order.js");
+    library = new Map(keysIn(PREFIX).map((k) => [k, objects.get(k).etag]));
+    tokens = {};
+    for (const slug of ["admin", "moderator"]) {
+      tokens[slug] = (await request(app).post("/api/auth/login").send({ email: `${slug}-lib@test.local`, password: "Password12345" })).body.token;
+    }
+  });
+
+  test("with no order chosen the website is in file-name order, as before", async () => {
+    assert.ok(!objects.has(ORDER_FILE));
+    await assertSite(ORDER);
+    const tab = await list({ set: "order", list: "first", limit: 10 });
+    assert.equal(tab.status, 200, JSON.stringify(tab.body));
+    assert.deepEqual(tab.body.data, []);
+    assert.equal(tab.body.meta.total, 0);
+    assert.deepEqual(tab.body.meta.order, { first: 0, last: 0, max: 1000, updated_at: null, unreadable: false });
+    assert.equal(tab.body.meta.website_page_size, 10);
+  });
+
+  test("shown first: the chosen photos open page 1 in the chosen order; every photo still shown once", async () => {
+    const chosen = [ORDER[20], ORDER[3], ORDER[15]];
+    const res = await orderAct("pin", { ids: chosen, list: "first" });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.deepEqual(res.body.data, { ok: chosen, failed: [] });
+    assert.deepEqual(savedNames("first"), chosen);
+    const saved = JSON.parse(objects.get(ORDER_FILE).body);
+    assert.equal(saved.version, 1);
+    assert.equal(saved.prefix, PREFIX);
+    assert.ok(!objects.get(ORDER_FILE).body.includes("Combined_Photos/0"), "names are kept relative to the folder");
+    await assertSite(expectedSite(chosen, []));
+
+    const tab = await list({ set: "order", list: "first", limit: 10 });
+    assert.deepEqual(tab.body.data.map((r) => r.name), chosen);
+    assert.deepEqual(tab.body.data.map((r) => r.website_order), chosen.map((_, i) => ({ list: "first", position: i + 1, page: 1 })));
+    assert.ok(tab.body.data.every((r) => r.url && r.in_folder === true && r.on_website === true && r.size_bytes === sizeOf(r.name)));
+    assert.equal(tab.body.meta.order.first, 3);
+    const all = (await adminPages(50)).flatMap((p) => p.data);
+    assert.deepEqual(all.map((r) => r.name), ORDER, "the admin list stays in file-name order");
+    assert.deepEqual(all.filter((r) => r.website_order).map((r) => r.name).sort(byteOrder), [...chosen].sort(byteOrder));
+  });
+
+  test("shown last, positions, moves within and between the lists", async () => {
+    let first = [ORDER[20], ORDER[3], ORDER[15]];
+    let last = [ORDER[0], ORDER[1]];
+    assert.deepEqual((await orderAct("pin", { ids: last, list: "last" })).body.data.ok, last);
+    await assertSite(expectedSite(first, last));
+    let tab = await list({ set: "order", list: "last", limit: 10 });
+    assert.deepEqual(tab.body.data.map((r) => r.website_order), [
+      { list: "last", position: 1, page: 3 },
+      { list: "last", position: 2, page: 3 },
+    ]);
+
+    // at a place: 2 = after the first photo of the list
+    await orderAct("pin", { ids: [ORDER[10]], list: "first", position: 2 });
+    first = [ORDER[20], ORDER[10], ORDER[3], ORDER[15]];
+    assert.deepEqual(savedNames("first"), first);
+    // a photo of the other list moves (never in both)
+    await orderAct("pin", { ids: [ORDER[0]], list: "first", position: 1 });
+    first = [ORDER[0], ...first];
+    last = [ORDER[1]];
+    assert.deepEqual([savedNames("first"), savedNames("last")], [first, last]);
+    await assertSite(expectedSite(first, last));
+
+    // move: one place, a place past the end (= last), the same place (nothing written)
+    const moved = await orderAct("move", { id: ORDER[15], list: "first", position: 1 });
+    assert.equal(moved.status, 200, JSON.stringify(moved.body));
+    assert.deepEqual(moved.body.data, { name: ORDER[15], list: "first", position: 1 });
+    first = [ORDER[15], ORDER[0], ORDER[20], ORDER[10], ORDER[3]];
+    assert.deepEqual(savedNames("first"), first);
+    assert.equal((await orderAct("move", { id: ORDER[0], list: "first", position: 99 })).body.data.position, 5);
+    first = [ORDER[15], ORDER[20], ORDER[10], ORDER[3], ORDER[0]];
+    const etag = objects.get(ORDER_FILE).etag;
+    await orderAct("move", { id: ORDER[0], list: "first", position: 5 });
+    assert.equal(objects.get(ORDER_FILE).etag, etag, "no change, no write");
+    assert.equal((await orderAct("move", { id: ORDER[2], list: "first", position: 1 })).status, 404);
+    await assertSite(expectedSite(first, last));
+
+    // back to file-name order
+    const cleared = await orderAct("unpin", { ids: [ORDER[10], ORDER[2]] });
+    assert.deepEqual(cleared.body.data.ok, [ORDER[10]]);
+    assert.match(cleared.body.data.failed[0].reason, /Not in the website order/);
+    first = first.filter((n) => n !== ORDER[10]);
+    await assertSite(expectedSite(first, last));
+    tab = await list({ set: "order", list: "first", limit: 10, page: 1 });
+    assert.deepEqual(tab.body.data.map((r) => r.name), first);
+  });
+
+  test("every page is exact across the borders of the lists, with many photos chosen and removed ones", async () => {
+    await orderAct("unpin", { ids: ORDER });
+    const first = [ORDER[24], ORDER[2], ORDER[7], ORDER[8], ORDER[9], ORDER[13], ORDER[5], ORDER[17], ORDER[18], ORDER[19], ORDER[11], ORDER[6]];
+    const last = [ORDER[4], ORDER[23], ORDER[12], ORDER[14], ORDER[16], ORDER[21], ORDER[22]];
+    await orderAct("pin", { ids: first, list: "first" });
+    await orderAct("pin", { ids: last, list: "last" });
+    await assertSite(expectedSite(first, last));
+    // the photos shown on page 2 and page 3 come straight from a direct jump
+    const page3 = (await photos(3)).body.data.map((p) => keyOfLink(p.src).slice(PREFIX.length));
+    assert.deepEqual(page3, expectedSite(first, last).slice(20));
+
+    // removed photos of either list and of the file-name part
+    await act("website", { ids: [ORDER[2], ORDER[21], ORDER[1]], on_website: false });
+    await assertSite(expectedSite(first, last));
+    const tab = await list({ set: "order", list: "first", limit: 10 });
+    const off = tab.body.data.find((r) => r.name === ORDER[2]);
+    assert.deepEqual([off.on_website, off.website_order], [false, { list: "first", position: 2, page: null }]);
+    assert.equal(tab.body.data.find((r) => r.name === ORDER[7]).website_order.page, 1, "the photos after it move up");
+
+    // pinning a removed photo is refused; restored, a removed photo of a list takes its place again
+    const refused = await orderAct("pin", { ids: [ORDER[1]], list: "first" });
+    assert.deepEqual(refused.body.data.ok, []);
+    assert.match(refused.body.data.failed[0].reason, /Removed from the website/);
+    await act("website", { ids: [ORDER[2], ORDER[21], ORDER[1]], on_website: true });
+    await assertSite(expectedSite(first, last));
+    for (const limit of [10, 20, 50, 100]) {
+      assert.deepEqual((await adminPages(limit)).flatMap((p) => p.data.map((r) => r.name)), ORDER, `admin pages of ${limit}`);
+    }
+  });
+
+  test("trash takes a photo out of the order; one deleted straight from S3 is left out after a count", async () => {
+    const first = savedNames("first");
+    const last = savedNames("last");
+    const trashed = first[0];
+    assert.deepEqual((await act("trash", { ids: [trashed] })).body.data.ok, [trashed]);
+    assert.ok(!savedNames("first").includes(trashed), "out of the saved order");
+    await assertSite(expectedSite(first.slice(1), last));
+    assert.deepEqual((await act("restore", { ids: [trashed] })).body.data.ok, [trashed]);
+    await assertSite(expectedSite(first.slice(1), last));
+
+    // deleted in the S3 console (not through the admin): a count leaves it out, and pages stay exact
+    const gone = first[3];
+    const object = objects.get(PREFIX + gone);
+    objects.delete(PREFIX + gone);
+    await index.recount();
+    await assertSite(expectedSite(first.slice(1), last));
+    const row = (await list({ set: "order", list: "first", limit: 20 })).body.data.find((r) => r.name === gone);
+    assert.deepEqual([row.in_folder, row.website_order.page], [false, null]);
+    // uploaded again: back in its place after the next count
+    objects.set(PREFIX + gone, object);
+    await index.recount();
+    await assertSite(expectedSite(first.slice(1), last));
+    assert.equal((await list({ set: "order", list: "first", limit: 20 })).body.data.find((r) => r.name === gone).in_folder, true);
+  });
+
+  test("while the photos are counted (no total yet), page 1 still opens with the photos shown first", async () => {
+    const first = savedNames("first");
+    index.resetForTests({ every: EVERY });
+    const seen = [];
+    for (let p = 1; p < 10; p++) {
+      const res = await photos(p);
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      assert.equal(res.body.meta.total, null);
+      seen.push(...res.body.data.map((x) => keyOfLink(x.src).slice(PREFIX.length)));
+      if (!res.body.meta.has_next) break;
+    }
+    // the "last" photos keep their file-name place until the end of the list is known
+    assert.deepEqual(seen, expectedSite(first, []));
+    await index.recount();
+    await assertSite(expectedSite(first, savedNames("last")));
+  });
+
+  test("two admins at once, and another server saving in between: no change is lost", async () => {
+    const before = savedNames("first");
+    const extra = [ORDER[0], ORDER[1], ORDER[3], ORDER[10], ORDER[15]].filter((n) => !before.includes(n) && !savedNames("last").includes(n));
+    const results = await Promise.all(extra.map((name) => orderAct("pin", { ids: [name], list: "first" })));
+    assert.ok(results.every((r) => r.status === 200 && r.body.data.ok.length === 1), JSON.stringify(results.map((r) => r.body)));
+    assert.deepEqual(new Set(savedNames("first")), new Set([...before, ...extra]));
+
+    // another server saves the order between this one's read and write: the write is refused (If-Match) and made
+    // again on the newer order
+    const other = ORDER[20];
+    await orderAct("unpin", { ids: [other] });
+    hooks.beforeOrderPut = () => {
+      hooks.beforeOrderPut = null;
+      const data = JSON.parse(objects.get(ORDER_FILE).body);
+      data.lists.last.push([other, Date.now()]);
+      putText(ORDER_FILE, JSON.stringify(data));
+    };
+    const mine = ORDER[22];
+    await orderAct("unpin", { ids: [mine] });
+    const res = await orderAct("pin", { ids: [mine], list: "first", position: 1 });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(savedNames("first")[0], mine);
+    assert.equal(savedNames("last").at(-1), other, "the other server's change is kept");
+    await assertSite(expectedSite(savedNames("first"), savedNames("last")));
+
+    // someone else keeps saving: after a few tries the admin is asked to try again, and nothing is half-changed
+    hooks.beforeOrderPut = () => putText(ORDER_FILE, objects.get(ORDER_FILE).body);
+    const busy = await orderAct("move", { id: mine, list: "first", position: 2 });
+    hooks.beforeOrderPut = null;
+    assert.equal(busy.status, 409);
+    assert.match(busy.body.error?.message ?? JSON.stringify(busy.body), /try again/);
+    assert.equal(savedNames("first")[0], mine);
+  });
+
+  test("an unreadable or odd order file never breaks the website; saving the order again fixes it", async () => {
+    const good = objects.get(ORDER_FILE);
+    putText(ORDER_FILE, "{not json");
+    await order.reload();
+    await assertSite(ORDER);
+    assert.equal((await list({ limit: 10 })).body.meta.order.unreadable, true);
+
+    putText(ORDER_FILE, JSON.stringify({ version: 1, prefix: "Other_Folder/", lists: { first: [[ORDER[5], 1]], last: [] } }));
+    await order.reload();
+    await assertSite(ORDER);
+
+    // bad entries are skipped: paths out of the folder, non-photos, duplicates, malformed ones
+    putText(ORDER_FILE, JSON.stringify({
+      version: 1, prefix: PREFIX,
+      lists: { first: [["../x.jpg", 1], ["notes.txt", 1], [ORDER[5], 1], [ORDER[5], 2], "bad", [ORDER[6]], [null, 1]], last: [[ORDER[5], 1], [ORDER[7], 1]], other: [[ORDER[9], 1]] },
+    }));
+    await order.reload();
+    await assertSite(expectedSite([ORDER[5], ORDER[6]], [ORDER[7]]));
+
+    putText(ORDER_FILE, "{not json");
+    await order.reload();
+    assert.deepEqual((await orderAct("pin", { ids: [ORDER[8]], list: "first" })).body.data.ok, [ORDER[8]]);
+    assert.deepEqual(JSON.parse(objects.get(ORDER_FILE).body).lists.first.map(([n]) => n), [ORDER[8]]);
+    assert.equal((await list({ limit: 10 })).body.meta.order.unreadable, false);
+    await assertSite(expectedSite([ORDER[8]], []));
+
+    // deleted from S3: file-name order
+    objects.delete(ORDER_FILE);
+    await order.reload();
+    await assertSite(ORDER);
+    objects.set(ORDER_FILE, good);
+    await order.reload();
+    await assertSite(expectedSite(savedNames("first"), savedNames("last")));
+  });
+
+  test("S3 failures: the website keeps working; a failed save says so and changes nothing", async () => {
+    const expected = expectedSite(savedNames("first"), savedNames("last"));
+    // the first read of the order fails: file-name order meanwhile, never an error page
+    order.resetForTests();
+    faults.orderGet = 1;
+    const page = await photos(1);
+    assert.equal(page.status, 200);
+    assert.deepEqual(page.body.data.map((x) => keyOfLink(x.src).slice(PREFIX.length)), ORDER.slice(0, 10));
+    await order.reload();
+    await assertSite(expected);
+
+    faults.orderPut = 1;
+    const body = objects.get(ORDER_FILE).body;
+    const failed = await orderAct("pin", { ids: [ORDER[12]], list: "first", position: 1 });
+    assert.equal(failed.status, 502);
+    assert.match(JSON.stringify(failed.body), /S3 did not respond/);
+    assert.equal(objects.get(ORDER_FILE).body, body);
+    await assertSite(expected);
+
+    faults.head = 1;
+    const partial = await orderAct("pin", { ids: [ORDER[12], ORDER[13]], list: "last" });
+    assert.equal(partial.status, 200);
+    assert.equal(partial.body.data.ok.length, 1);
+    assert.match(partial.body.data.failed[0].reason, /S3 did not respond/);
+    await orderAct("unpin", { ids: partial.body.data.ok });
+    assert.deepEqual((await orderAct("pin", { ids: ["01-11-2026_Nobody.jpg"], list: "first" })).body.data.failed[0].reason, "No longer in the photo folder");
+  });
+
+  test("at most 1,000 photos a list: the rest are refused, moves inside a full list still work", async () => {
+    const good = objects.get(ORDER_FILE);
+    const filler = Array.from({ length: 1000 }, (_, i) => [`zz-filler-${String(i).padStart(4, "0")}.jpg`, 1]);
+    putText(ORDER_FILE, JSON.stringify({ version: 1, prefix: PREFIX, lists: { first: filler, last: [] } }));
+    await order.reload();
+    const full = await orderAct("pin", { ids: [ORDER[2], filler[5][0]], list: "first", position: 1 });
+    assert.equal(full.status, 200);
+    assert.match(full.body.data.failed.find((f) => f.name === ORDER[2]).reason, /full/);
+    assert.equal((await orderAct("move", { id: filler[999][0], list: "first", position: 1 })).status, 200);
+    assert.equal(savedNames("first")[0], filler[999][0]);
+    assert.equal(savedNames("first").length, 1000);
+    assert.deepEqual((await orderAct("pin", { ids: [ORDER[2]], list: "last" })).body.data.ok, [ORDER[2]]);
+    objects.set(ORDER_FILE, good);
+    await order.reload();
+  });
+
+  test("checked input, permissions, audit, and nothing in the photo folder changed", async () => {
+    for (const body of [
+      { ids: [ORDER[0]], list: "middle" },
+      { ids: [ORDER[0]], list: "first", position: 0 },
+      { ids: [ORDER[0]], list: "first", position: -1 },
+      { ids: [ORDER[0]], list: "first", position: 1.5 },
+      { ids: [ORDER[0]], list: "first", position: "2" },
+      { ids: ["../x.jpg"], list: "first" },
+      { ids: ["notes.txt"], list: "first" },
+      { ids: [], list: "first" },
+      { ids: Array.from({ length: 201 }, (_, i) => `p${i}.jpg`), list: "first" },
+    ]) assert.equal((await orderAct("pin", body)).status, 400, JSON.stringify(body).slice(0, 80));
+    assert.equal((await orderAct("move", { id: ORDER[0], list: "first" })).status, 400);
+    assert.equal((await orderAct("move", { id: "../a.jpg", list: "first", position: 1 })).status, 400);
+    assert.equal((await orderAct("unpin", { ids: ["a/../b.jpg"] })).status, 400);
+    assert.equal((await list({ set: "order", list: "middle" })).status, 400);
+
+    // the Admin role may change the order (write); a Moderator cannot see the library at all
+    assert.equal((await orderAct("pin", { ids: [ORDER[9]], list: "last" }, tokens.admin)).status, 200);
+    assert.equal((await orderAct("unpin", { ids: [ORDER[9]] }, tokens.admin)).status, 200);
+    assert.equal((await orderAct("pin", { ids: [ORDER[9]], list: "last" }, tokens.moderator)).status, 403);
+    assert.equal((await request(app).post("/api/admin/s3-library/order/pin").send({ ids: [ORDER[9]], list: "last" })).status, 401);
+
+    await new Promise((r) => setTimeout(r, 200));
+    const audit = (await pool.query("SELECT action FROM audit_logs WHERE entity = 's3_photo'")).rows.map((r) => r.action);
+    for (const action of ["s3_photo_order_first", "s3_photo_order_last", "s3_photo_order_move", "s3_photo_order_clear"]) {
+      assert.ok(audit.includes(action), action);
+    }
+
+    // through all of this the photo folder holds the same photos; only the trashed-and-restored one was rewritten
+    const now = new Map(keysIn(PREFIX).map((k) => [k, objects.get(k).etag]));
+    assert.deepEqual([...now.keys()], [...library.keys()]);
+    const rewritten = [...now].filter(([k, etag]) => library.get(k) !== etag).map(([k]) => k);
+    assert.ok(rewritten.length <= 1, rewritten.join(", "));
+  });
+
+  test("a restart reads the saved order back, without counting again", async () => {
+    const expected = expectedSite(savedNames("first"), savedNames("last"));
+    index.resetForTests({ every: EVERY });
+    countListings = 0;
+    await index.startLibraryIndex();
+    assert.equal(countListings, 0);
+    await assertSite(expected);
   });
 });

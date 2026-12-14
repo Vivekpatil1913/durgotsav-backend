@@ -4,10 +4,13 @@
 //
 // Run it on the server (the instance role gives it S3 access) from a folder holding the NEW code. It does not touch the
 // running API or the database, and it never downloads an image:
-//   * Every S3 request goes through a guard: only ListObjectsV2, HeadObject and GetObject of the small JSON count file
-//     (Website_Photos/photo-count.json) reach S3. Any other GetObject, and every PutObject, CopyObject and
-//     DeleteObject, is stopped before it leaves this process. "Remove from website" is exercised with its marker kept
-//     in memory here (never written to S3), so the real data shows exactly what the website would show.
+//   * Every S3 request goes through a guard: only ListObjectsV2, HeadObject and GetObject of the two small JSON files
+//     (Website_Photos/photo-count.json, Website_Photos/website-order.json) reach S3. Any other GetObject, and every
+//     PutObject, CopyObject and DeleteObject, is stopped before it leaves this process.
+//   * The live state (photos removed from the website, the website order) is only read and reported. The checks start
+//     from "every photo on the website, file-name order" and keep their own changes in memory here (never written to
+//     S3): "Remove from website" with its marker, the website order (photos shown first / last) with its file, so the
+//     real data shows exactly what the website would show.
 //   * Image links are checked by their form, and by a HEAD request (headers only, no image data) on a signed link.
 //   * Nothing is written to disk. File names in the output have their long digit runs (mobile numbers) masked.
 //   * --write-test (optional): also writes, reads back and deletes one small text file Website_Photos/__verify/<time>.txt
@@ -55,12 +58,15 @@ const WEB = storage.websitePrefix();
 const TRASH = storage.trashPrefix();
 const REMOVED = `${WEB}removed/`;
 const COUNT_FILE = `${WEB}photo-count.json`;
+const ORDER_FILE = `${WEB}website-order.json`;
 const VERIFY_PREFIX = `${WEB}__verify/`;
 
 const real = { send: storage.libraryTransport.send, presign: storage.libraryTransport.presign };
 const calls = { list: 0, head: 0, getJson: 0, writeTest: 0 };
 const kept = []; // what the code asked to write or delete, kept here instead
 const overlay = new Set(); // "removed" markers, in memory only
+const orderOverlay = { body: null, etag: null, seq: 0 }; // the website order file, in memory only (null: none)
+const refused = () => Object.assign(new Error("PreconditionFailed"), { name: "PreconditionFailed", $metadata: { httpStatusCode: 412 } });
 let failNextList = false; // to see how a failing S3 request is answered (the next listing of the photos folder)
 let allowWriteTest = false;
 let server = null;
@@ -75,23 +81,31 @@ storage.libraryTransport.send = async (command, options) => {
       failNextList = false;
       throw Object.assign(new Error("Simulated S3 failure (verification)"), { name: "ServiceUnavailable", $metadata: { httpStatusCode: 503 } });
     }
-    calls.list += 1;
-    const out = await real.send(command, options);
-    if (input.Prefix === REMOVED && overlay.size) {
-      const keys = new Set((out.Contents ?? []).map((o) => o.Key));
-      for (const key of overlay) {
-        if (!keys.has(key) && (!input.StartAfter || byteSort(key, input.StartAfter) > 0)) {
-          (out.Contents ??= []).push({ Key: key, Size: 0, LastModified: new Date(), ETag: '"overlay"' });
-        }
-      }
-      out.Contents.sort((a, b) => byteSort(a.Key, b.Key));
+    // The live markers are left out (counted in section 1): the checks start from "every photo on the website"
+    if (input.Prefix === REMOVED) {
+      const keys = [...overlay].filter((key) => !input.StartAfter || byteSort(key, input.StartAfter) > 0).sort(byteSort);
+      return { Contents: keys.map((Key) => ({ Key, Size: 0, LastModified: new Date(), ETag: '"overlay"' })), IsTruncated: false };
     }
-    return out;
+    calls.list += 1;
+    return real.send(command, options);
   }
   if (name === "HeadObjectCommand") {
     calls.head += 1;
     if (overlay.has(input.Key)) return { ContentLength: 0, ETag: '"overlay"', LastModified: new Date(), Metadata: {} };
     return real.send(command, options);
+  }
+  if (name === "GetObjectCommand" && input.Key === ORDER_FILE) {
+    if (orderOverlay.body === null) throw Object.assign(new Error("NoSuchKey"), { name: "NoSuchKey", $metadata: { httpStatusCode: 404 } });
+    return { ETag: orderOverlay.etag, Body: { transformToString: async () => orderOverlay.body } };
+  }
+  if (name === "PutObjectCommand" && input.Key === ORDER_FILE) {
+    // the same conditional-write rules as S3
+    if (input.IfNoneMatch === "*" && orderOverlay.body !== null) throw refused();
+    if (input.IfMatch && input.IfMatch !== orderOverlay.etag) throw refused();
+    orderOverlay.body = String(input.Body ?? "");
+    orderOverlay.etag = `"overlay-${(orderOverlay.seq += 1)}"`;
+    kept.push({ action: `PutObject website-order.json, ${fmt(Buffer.byteLength(orderOverlay.body))} bytes (kept in memory)`, key: input.Key });
+    return { ETag: orderOverlay.etag };
   }
   if (name === "GetObjectCommand") {
     if (input.Key === COUNT_FILE || (allowWriteTest && input.Key?.startsWith(VERIFY_PREFIX))) {
@@ -167,6 +181,37 @@ try {
   pass("permissions", `s3:GetObject on ${COUNT_FILE}`, text === null ? "file not there yet (expected before the first deploy)" : `saved count present, ${fmt(text.length)} bytes`);
 } catch (err) {
   fail("permissions", `s3:GetObject on ${COUNT_FILE}`, err.message);
+}
+// The live state, read only: photos removed from the website, and the website order
+try {
+  let markers = 0;
+  let startAfter;
+  for (;;) {
+    const out = await real.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: REMOVED, MaxKeys: 1000, ...(startAfter ? { StartAfter: startAfter } : {}) }));
+    calls.list += 1;
+    markers += (out.Contents ?? []).length;
+    if (!out.IsTruncated || !out.Contents?.length) break;
+    startAfter = out.Contents.at(-1).Key;
+  }
+  info("live", "photos removed from the website now", `${fmt(markers)} marker(s) in ${REMOVED}; read only — the checks below start from every photo on the website`);
+} catch (err) {
+  fail("permissions", `s3:ListBucket on ${REMOVED}`, `${err.name}: ${err.message}`);
+}
+try {
+  const out = await real.send(new GetObjectCommand({ Bucket: bucket, Key: ORDER_FILE }));
+  const text = await out.Body.transformToString();
+  calls.getJson += 1;
+  let summary;
+  try {
+    const data = JSON.parse(text);
+    summary = `${fmt(data.lists?.first?.length ?? 0)} shown first, ${fmt(data.lists?.last?.length ?? 0)} shown last, saved ${data.updated_at ?? "?"}`;
+  } catch {
+    summary = "not readable as a website order (the website then shows file-name order)";
+  }
+  pass("permissions", `s3:GetObject on ${ORDER_FILE}`, `live website order: ${summary}, ${fmt(text.length)} bytes; read only — the checks below use their own order in memory`);
+} catch (err) {
+  if (storage.isNotFound(err)) pass("permissions", `s3:GetObject on ${ORDER_FILE}`, "no website order saved yet (expected until an admin first places a photo)");
+  else fail("permissions", `s3:GetObject on ${ORDER_FILE}`, `${err.name}: ${err.message}`);
 }
 if (WRITE_TEST) {
   allowWriteTest = true;
@@ -245,7 +290,7 @@ if (raw.otherExt.size) {
 }
 info("count", "total size of the images", `${(raw.bytes / 1024 ** 3).toFixed(2)} GB (sizes from the listing; nothing downloaded)`);
 check(status.library_total === raw.images, "count", "library total = independent count", `${fmt(status.library_total)} vs ${fmt(raw.images)}`);
-check(status.removed_total === 0, "count", "no photo removed from the website yet (all visible by default)", `${fmt(status.removed_total)} removal markers in ${REMOVED}`);
+check(status.removed_total === 0, "count", "the checks start with every photo on the website (live removals left out, see above)", `${fmt(status.removed_total)} removal markers in memory`);
 check(status.website_total === raw.images, "count", "website total = all images", `${fmt(status.website_total)}`);
 info("count", "time and S3 requests", `library count ${librarySeconds.toFixed(1)} s with ${fmt(calls.list - listsBefore)} list requests; independent count ${raw.seconds.toFixed(1)} s with ${fmt(raw.requests)} (run side by side)`);
 info("count", "memory", `process grew ${((process.memoryUsage().rss - memBefore) / 1024 ** 2).toFixed(0)} MB (most of it this check's own sample of keys)`);
@@ -418,6 +463,74 @@ const p1Again = await get("?page=1");
 check(restoreResult.ok.length === victims.length && restoredCount.body?.data?.total === total && sameList((p1Again.body?.data ?? []).map((p) => keyOfSignedUrl(p.src)), expected(0, 10) ?? []),
   "remove", "Restore to website brings them back at their place", `total ${fmt(restoredCount.body?.data?.total)}`);
 
+// ---------------------------------------------------------------- 5b. Website order on the real data (kept in memory)
+
+const pick = (positions, not = []) => [...new Set(positions)].filter((p) => p >= 0 && p < total && at.has(p) && !not.includes(p));
+const firstPos = pick([Math.min(total - 1, 20_000), 7, 1, 12]);
+const lastPos = pick([3, total - 2], firstPos);
+if (total < 40 || firstPos.length < 2 || lastPos.length < 1) {
+  untested("order", "website order on the real data", `too few photos (${fmt(total)})`);
+} else {
+  let firstKeys = firstPos.map((p) => at.get(p));
+  const lastKeys = lastPos.map((p) => at.get(p));
+  const pinnedPos = [...firstPos, ...lastPos].sort((a, b) => a - b);
+  const middle = total - firstKeys.length - lastKeys.length;
+  // The website's i-th photo with this order: the "first" ones, every other photo in file-name order, the "last" ones
+  // (null when it is outside this check's sample)
+  const orderedAt = (i) => {
+    if (i < firstKeys.length) return firstKeys[i];
+    if (i >= firstKeys.length + middle) return lastKeys[i - firstKeys.length - middle];
+    let pos = i - firstKeys.length;
+    for (const p of pinnedPos) if (p <= pos) pos += 1;
+    return at.get(pos) ?? null;
+  };
+  const orderedExpected = (offset, n) => {
+    const out = [];
+    for (let i = offset; i < Math.min(offset + n, total); i += 1) {
+      const key = orderedAt(i);
+      if (!key) return null;
+      out.push(key);
+    }
+    return out;
+  };
+  const checkPages = async (label) => {
+    const pages = [1, 2, ...(total > 10_030 ? [1001] : []), publicPages - 1, publicPages].filter((p) => p >= 1 && p <= publicPages);
+    for (const page of new Set(pages)) {
+      const r = await get(`?page=${page}`);
+      const want = orderedExpected((page - 1) * 10, 10);
+      const got = (r.body?.data ?? []).map((p) => keyOfSignedUrl(p.src));
+      if (!want) { info("order", `page ${fmt(page)}`, "skipped (not in this check's sample)"); continue; }
+      const ok = r.status === 200 && sameList(got, want) && r.body?.meta?.total === total;
+      check(ok, "order", `${label}: page ${fmt(page)} of ${fmt(publicPages)}`, ok ? `${ms(r.time)}, ${r.lists} S3 list request(s)` : `status ${r.status}, ${firstDiff(got, want)}`);
+    }
+  };
+
+  const placedFirst = await library.pinToWebsiteOrder(firstKeys.map(nameOf), "first");
+  const placedLast = await library.pinToWebsiteOrder(lastKeys.map(nameOf), "last");
+  check(placedFirst.ok.length === firstKeys.length && placedLast.ok.length === lastKeys.length, "order",
+    `put ${firstKeys.length} photos first (one from position ${fmt(firstPos[0] + 1)}) and ${lastKeys.length} last — order kept in memory, not written to S3`,
+    [...placedFirst.failed, ...placedLast.failed].map((f) => `${mask(f.name)}: ${f.reason}`).join("; "));
+  const counted = await get("/count");
+  check(counted.body?.data?.total === total, "order", "the website total does not change", fmt(counted.body?.data?.total));
+  await checkPages("chosen photos first and last");
+
+  const tab = await library.adminList({ set: "order", list: "first", page: 1, limit: 20 });
+  check(sameList(tab.data.map((r) => LIB + r.name), firstKeys) && tab.data.every((r, i) => r.website_order?.position === i + 1 && r.website_order?.page === 1 && r.in_folder === true),
+    "order", "admin 'Website order' tab lists them in order, on website page 1", `${tab.meta.total} photo(s)`);
+
+  await library.moveInWebsiteOrder(nameOf(firstKeys[2]), "first", 1);
+  firstKeys = [firstKeys[2], ...firstKeys.filter((_, i) => i !== 2)];
+  await checkPages("after moving place #3 to #1");
+
+  const nobody = await library.pinToWebsiteOrder(["no-such-photo-for-verification.jpg"], "first");
+  check(nobody.failed[0]?.reason === "No longer in the photo folder", "order", "placing a photo that is not in S3 is refused", nobody.failed[0]?.reason ?? "");
+
+  const cleared = await library.unpinFromWebsiteOrder([...firstKeys, ...lastKeys].map(nameOf));
+  const back = await get("?page=1");
+  check(cleared.ok.length === firstKeys.length + lastKeys.length && sameList((back.body?.data ?? []).map((p) => keyOfSignedUrl(p.src)), expected(0, 10) ?? []),
+    "order", "back to file-name order: page 1 as before", "");
+}
+
 // ---------------------------------------------------------------- 6. error handling
 
 failNextList = true;
@@ -433,7 +546,7 @@ finish();
 function finish() {
   server?.close?.();
   const writes = kept.filter((k) => !/kept in memory|in memory|not written/.test(k.action));
-  console.log("\nS3 requests made:", JSON.stringify({ list: calls.list + raw.requests, head: calls.head, get_json_count_file: calls.getJson, write_test: calls.writeTest }));
+  console.log("\nS3 requests made:", JSON.stringify({ list: calls.list + raw.requests, head: calls.head, get_json_files: calls.getJson, write_test: calls.writeTest }));
   console.log(`Writes asked for by the code and kept here: ${kept.length - writes.length} (${[...new Set(kept.filter((k) => !writes.includes(k)).map((k) => k.action.replace(/,.*$/, "")))].join("; ") || "none"})`);
   console.log(`Requests stopped by the read-only guard: ${writes.length}${writes.length ? ` — ${writes.map((w) => `${w.action} ${mask(w.key ?? "")}`).join("; ")}` : ""}`);
   console.log(`Images downloaded: 0 · written to S3: ${WRITE_TEST ? "only the one test text file, deleted again" : "nothing"}`);

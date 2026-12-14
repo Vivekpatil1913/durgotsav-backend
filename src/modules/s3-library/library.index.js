@@ -13,9 +13,14 @@
 // Removed photos. Every photo of the folder is on the website unless an admin removed it. A removed photo has an
 // empty marker object <website folder>removed/<file name>; the photo itself is never touched. The markers (few:
 // admins remove only unwanted photos) are kept in memory and read again from S3 every minute.
+//
+// Website order. Admins may put photos first (page 1 on) or last (the last pages): library.order.js. Those photos are
+// taken out of the file-name sequence here exactly like removed ones, and the website's pages put the two lists before
+// and after it (library.service.js).
 import { env } from "../../config/env.js";
 import { AppError } from "../../utils/errors.js";
 import { logger } from "../../utils/logger.js";
+import * as order from "./library.order.js";
 import * as s3 from "./library.storage.js";
 
 export const STEP = 1000;
@@ -63,9 +68,11 @@ const removed = {
   loadedAt: 0,
   loading: null,
   edits: [], // { name, removed, time } made here: re-applied to a reload that was already listing
+  version: 0, // changes whenever the list changes
 };
 
 function setRemoved(name, isRemoved, time = Date.now()) {
+  removed.version += 1;
   if (isRemoved) {
     removed.at.set(name, time);
     insertSorted(removed.sorted, name);
@@ -101,6 +108,7 @@ async function loadRemoved() {
   removed.sorted = sortBytes([...at.keys()]);
   removed.stale = removed.stale.filter((name) => at.has(name));
   removed.loadedAt = Date.now();
+  removed.version += 1;
 }
 
 function reloadRemoved() {
@@ -145,6 +153,41 @@ export async function unmarkRemoved(name) {
   notify();
 }
 
+// ---------------------------------------------------------------- website order (what the pages show)
+
+// The two lists as the website shows them: without photos removed from the website or no longer in the folder. With
+// the same names in S3's order, to take them out of the file-name sequence. Worked out again only after a change.
+let shown = null;
+export function websiteOrder() {
+  const key = `${order.version()}:${removed.version}`;
+  if (shown?.key === key) return shown;
+  const ok = (name) => !removed.at.has(name) && !order.isMissing(name);
+  const first = order.names("first").filter(ok);
+  const last = order.names("last").filter(ok);
+  shown = {
+    key,
+    first,
+    last,
+    hidden: {
+      none: { sorted: [], set: new Set() },
+      first: { sorted: sortBytes(first), set: new Set(first) },
+      all: { sorted: sortBytes([...first, ...last]), set: new Set([...first, ...last]) },
+    },
+  };
+  return shown;
+}
+order.onChange(() => notify());
+
+// The order read from S3 once, then refreshed in the background. Not readable: the pages use file-name order alone
+// (the order only arranges the photos; it never decides whether one is shown).
+export async function ensureOrderSafe() {
+  try {
+    await order.ensureOrder();
+  } catch (err) {
+    logger.warn({ err }, "S3 library: the website order could not be read; showing file-name order");
+  }
+}
+
 // ---------------------------------------------------------------- count and page map
 
 // map:  the last finished pass { total, checkpoints: [[name, photos up to and including it]], builtAt, seconds }
@@ -182,10 +225,11 @@ export function recordChange(name, delta) {
   notify();
 }
 
-// The nearest noted name at or before `offset` (0-based position among all photos, or among the website's)
-function locate(source, offset, visible) {
+// The nearest noted name at or before `offset` (0-based position among all photos, or among the website's file-name
+// sequence: without removed photos, nor the ones of the website order in `hidden`)
+function locate(source, offset, visible, hidden) {
   const cps = source?.checkpoints ?? [];
-  const posAt = (i) => cps[i][1] - (visible ? removedUpTo(cps[i][0]) : 0);
+  const posAt = (i) => cps[i][1] - (visible ? removedUpTo(cps[i][0]) + countUpTo(hidden.sorted, cps[i][0]) : 0);
   let lo = 0;
   let hi = cps.length - 1;
   let best = -1;
@@ -204,11 +248,13 @@ function locate(source, offset, visible) {
 const stillCounting = () => new AppError(503, "The photos are still being counted. Please try this page again in a minute.", { code: "PHOTOS_COUNTING" });
 
 // Photos at positions offset … offset + limit - 1 of the folder, in S3's name order: all of them (admin), or only
-// those on the website (`visible`). Returns { items: S3 objects, hasNext }.
-export async function readPage({ offset, limit, visible }) {
-  if (visible) await ensureRemoved();
+// those on the website (`visible`), leaving out the website order's photos too (`hide`: "first", "all" or "none"),
+// which the website shows elsewhere. Returns { items: S3 objects, hasNext }.
+export async function readPage({ offset, limit, visible, hide = "none" }) {
+  if (visible) await Promise.all([ensureRemoved(), ensureOrderSafe()]);
   if (!map && !pass && started) recount().catch(() => {});
-  const start = locate(map ?? pass, offset, visible);
+  const hidden = visible ? websiteOrder().hidden[hide] : websiteOrder().hidden.none;
+  const start = locate(map ?? pass, offset, visible, hidden);
   const folder = s3.libraryPrefix();
   let skip = offset - start.pos;
   const items = [];
@@ -221,7 +267,10 @@ export async function readPage({ offset, limit, visible }) {
     scanned += page.contents.length;
     for (const object of page.contents) {
       if (!s3.isLibraryImage(object)) continue;
-      if (visible && removed.at.has(object.Key.slice(folder.length))) continue;
+      if (visible) {
+        const name = object.Key.slice(folder.length);
+        if (removed.at.has(name) || hidden.set.has(name)) continue;
+      }
       if (skip > 0) skip -= 1;
       else if (items.length <= limit) items.push(object);
     }
@@ -250,7 +299,9 @@ export function countStatus() {
 // Starts a pass (or returns the one running); resolves when it has finished
 export function recount() {
   if (pass) return pass.promise;
-  const current = { total: 0, checkpoints: [], cursor: null, startedAt: Date.now(), seen: new Set() };
+  const current = { total: 0, checkpoints: [], cursor: null, startedAt: Date.now(), seen: new Set(),
+    // The photos of the website order when the pass began: each is checked against the whole folder
+    ordered: order.loaded() ? new Set(order.allNames()) : null, seenOrdered: new Set() };
   pass = current;
   current.promise = runPass(current).finally(() => {
     if (pass === current) pass = null;
@@ -275,6 +326,7 @@ async function runPass(current) {
         const name = object.Key.slice(folder.length);
         current.total += 1;
         if (removed.at.has(name)) current.seen.add(name);
+        if (current.ordered?.has(name)) current.seenOrdered.add(name);
         if (current.total % step === 0) current.checkpoints.push([name, current.total]);
       }
       truncated = page.truncated && page.contents.length > 0;
@@ -292,6 +344,8 @@ async function runPass(current) {
   map = { total: current.total, checkpoints: current.checkpoints, builtAt: new Date().toISOString(), seconds };
   // Markers removed before the pass began whose photo it did not find: no longer in the folder, left out of the counts
   removed.stale = sortBytes([...removed.at].filter(([name, at]) => at < current.startedAt && !current.seen.has(name)).map(([name]) => name));
+  // Photos of the website order when the pass began that it did not find: left out until they are back
+  if (current.ordered) order.setMissing([...current.ordered].filter((name) => order.has(name) && !current.seenOrdered.has(name)));
   logger.info({ photos: map.total, removed: removedCount(), seconds }, "S3 library: photos counted");
   notify();
   await save().catch((err) => logger.warn({ err }, "S3 library: could not save the photo count"));
@@ -336,8 +390,9 @@ async function loadSaved() {
 export async function startLibraryIndex() {
   if (!s3.libraryEnabled() || started) return;
   started = true;
-  const [markers, saved] = await Promise.allSettled([reloadRemoved(), loadSaved()]);
+  const [markers, saved, ordered] = await Promise.allSettled([reloadRemoved(), loadSaved(), order.reload()]);
   if (markers.status === "rejected") logger.warn({ err: markers.reason }, "S3 library: could not read the removed-photo list");
+  if (ordered.status === "rejected") logger.warn({ err: ordered.reason }, "S3 library: could not read the website order");
   if (saved.status === "rejected") logger.warn({ err: saved.reason }, "S3 library: could not read the saved photo count");
   const every = env.S3_LIBRARY_RECOUNT_MINUTES * 60_000;
   const age = map ? Date.now() - Date.parse(map.builtAt) : Infinity;
@@ -356,4 +411,7 @@ export function resetForTests({ every = STEP } = {}) {
   removed.stale = [];
   removed.loadedAt = 0;
   removed.edits = [];
+  removed.version += 1;
+  shown = null;
+  order.resetForTests();
 }
